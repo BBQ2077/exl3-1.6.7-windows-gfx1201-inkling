@@ -1,0 +1,28 @@
+From 5483eb071476ebdc1cd089b706e40d4d0218887b Mon Sep 17 00:00:00 2001
+From: hermes <h@local>
+Date: Sat, 17 Oct 2026 20:49:42 +0800
+Subject: [PATCH 19/27] setup.py: MSVC force-include of the ROCm compat layer
+ on Windows
+
+---
+ setup.py | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/setup.py b/setup.py
+index f0b37541..aaeae2ec 100644
+--- a/setup.py
++++ b/setup.py
+@@ -78,7 +78,12 @@ if hip:
+     if windows:
+         # HIP headers name std::int32_t etc. without including <cstdint> themselves
+         extra_cflags += ["/FIcstdint"]
+-    extra_cflags += cuda_flags.hip_include_flags(sources_dir)
++    if windows:
++        # MSVC takes the force-include and include path in its own spelling (it ignores -include)
++        _rocm_dir = os.path.abspath(os.path.join(sources_dir, "rocm"))
++        extra_cflags += ["/FI" + os.path.join(_rocm_dir, "compat.h"), "/I" + os.path.join(_rocm_dir, "include")]
++    else:
++        extra_cflags += cuda_flags.hip_include_flags(sources_dir)
+     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
+ 
+ # The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu)

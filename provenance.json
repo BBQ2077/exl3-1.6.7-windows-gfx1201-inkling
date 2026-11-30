@@ -1,0 +1,15 @@
+{
+  "created_at": "2026-11-30T14:49:08+08:00",
+  "target": "Windows x64 / AMD gfx1201",
+  "exllamav3_base": "turboderp-org/exllamav3 dev 58ae3027 (1.6.7)",
+  "exllamav3_patches": "patches/0001-0027 (inkling-dev 1c8e76e9)",
+  "python": "3.12.0",
+  "torch": "2.13.0+rocm10.1.0",
+  "triton_windows": "3.7.1.post27",
+  "build_torch": "2.13.0+rocm10.0.0rc4",
+  "model_weights": "External model folders (not included)",
+  "native_extensions": {
+    "exllamav3_ext.pyd": "ad3acac0309e7c035f7972dcdbfcde29f64402ae6023a7ea7240743358d09581",
+    "hip_utils.pyd": "88a529dc76e90a9876bd568bdd0df4185216eeb19ae67518f519ec5ac774adaf"
+  }
+}

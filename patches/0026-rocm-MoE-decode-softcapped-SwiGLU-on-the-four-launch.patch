@@ -1,0 +1,365 @@
+From 9bf20ff2e35b83afceb6e5660c57963314deb075 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Mon, 30 Nov 2026 13:31:58 +0800
+Subject: [PATCH 26/27] rocm MoE decode: softcapped SwiGLU on the four-launch
+ RDNA route (EXL3_ROCM_MOE_SOFTCAP), launch-shape env read once, stage mask
+
+---
+ doc/env_vars.md                               |  15 ++
+ .../libtorch/blocksparse_mlp.cpp              |  13 +-
+ .../rocm/quant/exl3_gemv_multirow_rdna.cu     | 131 +++++++++++++++++-
+ .../rocm/quant/exl3_moe_decode_rdna.cuh       |  29 ++++
+ exllamav3/modules/block_sparse_mlp.py         |   8 +-
+ 5 files changed, 184 insertions(+), 12 deletions(-)
+ create mode 100644 exllamav3/exllamav3_ext/rocm/quant/exl3_moe_decode_rdna.cuh
+
+diff --git a/doc/env_vars.md b/doc/env_vars.md
+index d6b996e2..54a60783 100644
+--- a/doc/env_vars.md
++++ b/doc/env_vars.md
+@@ -112,6 +112,21 @@ shared experts with 128-aligned widths and no post-norm. Under tensor parallelis
+ expert is placed whole on one rank (its contribution enters the all-reduce from that rank only)
+ rather than split across ranks. Set to `0` to keep the separate graph and the tensor split.
+ 
++### `EXL3_ROCM_MOE_SOFTCAP` (ROCm; default: `0`)
++
++Routes the softcapped SwiGLU experts (Inkling 2: `softcap(g) * sigmoid(g) * softcap(u)`) through the
++four-launch RDNA MoE decode (`exl3_rocm_moe_decode`, bsz 1..8) instead of the cooperative fused kernel.
++The activation is the coop kernel's `act_softcap_swiglu` in fp32 on the half gate/up outputs; routed sums
++match the coop route to about 1e-3 relative. RX 9070, Inkling-2-Mini sc_3.10bpw, one layer over all 24
++layers in turn: 242 -> 59 us at bsz 1, 1366 -> 370 us at bsz 8 (about 410 GB/s of expert weights).
++Read at model load.
++
++### `EXL3_MOE_DEC_STAGES` (ROCm; default: `15`)
++
++Bit mask of the four launches of the RDNA MoE decode (1 input rotation, 2 gate|up GEMV, 4 activation and
++down rotation, 8 down GEMV), for per-stage timing only; any value other than 15 gives wrong outputs. The
++op reads this, `EXL3_GEMV_TILES_T`, `EXL3_GEMV_SPLITK_WARPS` and the GEMV core selection once per process.
++
+ ### `EXL3_HC_FOLD` (default: `0` on CUDA, `1` on ROCm)
+ 
+ Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
+diff --git a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+index 1b01787a..65b81e66 100644
+--- a/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
++++ b/exllamav3/exllamav3_ext/libtorch/blocksparse_mlp.cpp
+@@ -14,6 +14,7 @@
+ #include "../routing.cuh"
+ #if defined(USE_ROCM)
+     #include "../rocm/quant/exl3_gemv_multirow_rdna.cuh"
++    #include "../rocm/quant/exl3_moe_decode_rdna.cuh"
+ #endif
+ 
+ std::tuple<at::Tensor, at::Tensor> blocksparse_mlp_routing(
+@@ -169,13 +170,14 @@ bool BC_BlockSparseMLP::run_bszN_rdna
+     if (yh2.numel() < (int64_t) 2 * S * Hi || interm_gu.numel() < (int64_t) 2 * S * I
+         || interm_a2.numel() < (int64_t) S * I || out_d2.numel() < (int64_t) S * Ho) return false;
+ 
+-    exl3_rocm_moe_decode
++    exl3_rocm_moe_decode_act
+     (
+         y, selected_experts, routing_weights,
+         rdna_gu_trellis, rdna_gu_suh, rdna_gu_svh,
+         down_ptrs_trellis, down_ptrs_suh, down_ptrs_svh,
+         yh2, interm_gu, interm_a2, out_d2,
+-        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit
++        rdna_K_gu, rdna_cb, rdna_K_d, rdna_cb, act_limit,
++        act_softcap ? 1 : 0, act_softcap ? act_limit2 : 0.0
+     );
+ 
+     const int H = (int) out_bszn.size(-1);
+@@ -378,10 +380,13 @@ BC_BlockSparseMLP::BC_BlockSparseMLP
+         rdna_K_gu = kcode(up_K);
+         rdna_K_d = kcode(down_K);
+         rdna_cb = up_mul1 ? 2 : up_mcg ? 1 : 0;
+-        // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above
++        // EXL3_ROCM_MOE_DECODE=0 keeps run_bszN on the kernels above. The softcapped SwiGLU (Inkling2)
++        // takes this route with EXL3_ROCM_MOE_SOFTCAP=1, read at load
+         const char* env = std::getenv("EXL3_ROCM_MOE_DECODE");
++        const char* env_sc = std::getenv("EXL3_ROCM_MOE_SOFTCAP");
++        const bool sc_ok = env_sc && atoi(env_sc) != 0 && act_softcap && act_limit > 0.0f && act_limit2 > 0.0f;
+         rdna_moe = !(env && env[0] == '0')
+-            && gated && act_silu && !act_gelu && !act_silu_oai && !act_relu2 && !act_softcap
++            && gated && ((act_silu && !act_softcap) || sc_ok) && !act_gelu && !act_silu_oai && !act_relu2
+             && !gate_bias_ptrs && !up_bias_ptrs && !down_bias_ptrs
+             && min_expert < 0
+             && rdna_K_gu && rdna_K_d
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+index 86104a66..bd0e2de5 100644
+--- a/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_gemv_multirow_rdna.cu
+@@ -71,6 +71,7 @@
+ #include "exl3_gemv_multirow_rdna.cuh"
+ #include "exl3_gemv_multirow_rdna_kern.cuh"
+ #include "exl3_gemv_multirow_rdna_sites.cuh"
++#include "exl3_moe_decode_rdna.cuh"
+ 
+ #include <cstdlib>
+ #include <mutex>
+@@ -632,7 +633,9 @@ void exl3_moe_dec_had_act
+     half* __restrict__ a_had,              // (S, size_k)
+     const int size_k,
+     const int S,
+-    const float act_limit
++    const float act_limit,
++    const int act,
++    const float act_limit2
+ )
+ {
+     const int warp_id = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
+@@ -645,6 +648,29 @@ void exl3_moe_dec_had_act
+     half4 g = ((const half4*) (gu + off))[lane];
+     half4 u = ((const half4*) (gu + (int64_t) S * size_k + off))[lane];
+ 
++    if (act == 1)
++    {
++        // act_softcap_swiglu (exl3_moe_coop_kernel.cuh), fp32 per element
++        float2 gf[2] = { __half22float2(g.x), __half22float2(g.y) };
++        float2 uf[2] = { __half22float2(u.x), __half22float2(u.y) };
++        half2 r[2];
++        #pragma unroll
++        for (int i = 0; i < 2; ++i)
++        {
++            float a0 = act_limit * tanhf(gf[i].x / act_limit) * (1.0f / (1.0f + __expf(-gf[i].x)))
++                     * (act_limit2 * tanhf(uf[i].x / act_limit2));
++            float a1 = act_limit * tanhf(gf[i].y / act_limit) * (1.0f / (1.0f + __expf(-gf[i].y)))
++                     * (act_limit2 * tanhf(uf[i].y / act_limit2));
++            r[i] = __floats2half2_rn(a0, a1);
++        }
++        half4 a;
++        a.x = r[0];
++        a.y = r[1];
++        const half* suh = (const half*) suh_d[(int) sel[j]];
++        exl3_moe_had_in_128_v(a, a_had + off, suh + seg * 128, lane);
++        return;
++    }
++
+     // act_mul_kernel_h<ACT_SILU>, per half2
+     half2 xg[2] = { g.x, g.y };
+     half2 yu[2] = { u.x, u.y };
+@@ -723,6 +749,72 @@ void exl3_moe_dec_dot
+     }
+ }
+ 
++struct Exl3MoeDecEnv
++{
++    int core;       // exl3_gemv_core_mode()
++    int tiles_t;    // EXL3_GEMV_TILES_T: 0 unset, else 1 or EXL3_GEMV_TILES_TMAX
++    int splitk_w;   // EXL3_GEMV_SPLITK_WARPS: 0 unset, else 4 / 8 / 16
++    int stages;     // EXL3_MOE_DEC_STAGES
++};
++
++static const Exl3MoeDecEnv& exl3_moe_dec_env()
++{
++    static const Exl3MoeDecEnv e = []
++    {
++        Exl3MoeDecEnv r;
++        r.core = exl3_gemv_core_mode();
++        const char* tt = std::getenv("EXL3_GEMV_TILES_T");
++        r.tiles_t = tt ? (atoi(tt) >= 2 ? EXL3_GEMV_TILES_TMAX : 1) : 0;
++        const char* sw = std::getenv("EXL3_GEMV_SPLITK_WARPS");
++        const int w = sw ? atoi(sw) : 0;
++        r.splitk_w = (w == 4 || w == 8 || w == 16) ? w : 0;
++        const char* st = std::getenv("EXL3_MOE_DEC_STAGES");
++        r.stages = st ? atoi(st) : 15;
++        return r;
++    }();
++    return e;
++}
++
++// exl3_gemv_mr_warps / exl3_gemv_splitk_warps with the cached override
++static inline int exl3_moe_dec_warps(int size_k, int n_tiles, int bszm)
++{
++    if (n_tiles > EXL3_GEMV_SPLITK_MAX_TILES) return 4;
++    const Exl3MoeDecEnv& e = exl3_moe_dec_env();
++    if (e.splitk_w) return e.splitk_w;
++    const int k_tiles = size_k / 16;
++    const int blocks = n_tiles * (bszm > 0 ? bszm : 1);
++    if (k_tiles <= 128) return 4;
++    if (blocks >= 1024) return 4;
++    if (blocks < 128 || k_tiles >= 1024) return 16;
++    return 8;
++}
++
++// exl3_gemv_tiles_tpb with the cached override and multiprocessor count
++static inline int exl3_moe_dec_tpb(int core, int device, int n_tiles, int bszm, int warps)
++{
++    if (core != EXL3_GEMV_CORE_TILES) return 1;
++    const Exl3MoeDecEnv& e = exl3_moe_dec_env();
++    if (e.tiles_t) return e.tiles_t;
++    static std::atomic<int> mpc[64] = {};
++    int sms = 20;
++    if (device >= 0 && device < 64)
++    {
++        int v = mpc[device].load(std::memory_order_relaxed);
++        if (!v)
++        {
++            if (hipDeviceGetAttribute(&v, hipDeviceAttributeMultiprocessorCount, device) != hipSuccess || v <= 0)
++            {
++                (void) hipGetLastError();
++                v = 20;
++            }
++            mpc[device].store(v, std::memory_order_relaxed);
++        }
++        sms = v;
++    }
++    const long waves_t2 = (long) (n_tiles / 2) * bszm * warps;
++    return waves_t2 >= 1024L * sms / 20 ? 2 : 1;
++}
++
+ static void exl3_moe_dec_launch_dot
+ (
+     Exl3GemvMrParams* pb, const uintptr_t* B_list, const uintptr_t* svh_list, const int64_t* sel,
+@@ -732,9 +824,9 @@ static void exl3_moe_dec_launch_dot
+ {
+     const int n_tiles = size_n / 16;
+     // One token's slots per matrix: the rule the separate per-matrix calls apply
+-    const int warps = exl3_gemv_mr_warps(size_k, n_tiles, top_k);
+-    const int core = exl3_gemv_core_mode();
+-    const int tpb = exl3_gemv_tiles_tpb(core, device, n_tiles, slots, warps);
++    const int warps = exl3_moe_dec_warps(size_k, n_tiles, top_k);
++    const int core = exl3_moe_dec_env().core;
++    const int tpb = exl3_moe_dec_tpb(core, device, n_tiles, slots, warps);
+     dim3 grid(n_tiles / tpb, slots);
+     dim3 block(warps * 32);
+     size_t smem = exl3_gemv_mr_smem_bytes(warps, 1);
+@@ -787,10 +879,14 @@ bool exl3_rocm_moe_decode_fits(int S, int Hi, int I, int Ho, int K_gu, int cb_gu
+         && exl3_gemv_mr_k_ok(K_gu, cb_gu) && exl3_gemv_mr_k_ok(K_d, cb_d);
+ }
+ 
++// EXL3_MOE_DEC_STAGES: bit mask of the four launches below (1 had_gu, 2 gate|up dot, 4 had_act, 8 down dot),
++// unset = all; a stage profiling hook. This op reads it, EXL3_GEMV_TILES_T, EXL3_GEMV_SPLITK_WARPS and the
++// core selection (EXL3_ROCM_GEMV_TILES, EXL3_GEMV_LDS) once per process (exl3_moe_dec_env)
++
+ // cb: 0 = 3inst, 1 = mcg, 2 = mul1 (exl3_mgemm_gr's encoding). K: integer 1..8, or
+ // EXL3_HALF_BITS(k) = 16 + k for a k + 0.5 bpw mul1 matrix (the caller passes it only for
+ // half-rate layers, and only while EXL3_ROCM_HALF_GEMV is on)
+-void exl3_rocm_moe_decode
++void exl3_rocm_moe_decode_act
+ (
+     const at::Tensor& y,            // (bsz, Hi) half
+     const at::Tensor& sel,          // (bsz, top_k) int64
+@@ -809,10 +905,13 @@ void exl3_rocm_moe_decode
+     int64_t cb_gu,
+     int64_t K_d,
+     int64_t cb_d,
+-    double act_limit
++    double act_limit,
++    int64_t act,
++    double act_limit2
+ )
+ {
+     const at::cuda::OptionalCUDAGuard device_guard(y.device());
++    TORCH_CHECK(act == 0 || (act == 1 && act_limit > 0.0 && act_limit2 > 0.0), "moe_decode: activation");
+     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+     TORCH_CHECK_DTYPE(y, kHalf);
+     TORCH_CHECK_DTYPE(sel, kLong);
+@@ -847,8 +946,10 @@ void exl3_rocm_moe_decode
+     TORCH_CHECK(pb, "moe_decode: parameter block allocation failed");
+ 
+     const int64_t* sel_p = (const int64_t*) sel.data_ptr();
++    const int stages = exl3_moe_dec_env().stages;
+ 
+     // 1. gate|up input rotation
++    if (stages & 1)
+     {
+         int blocks = CEIL_DIVIDE(2 * S * (Hi / 128) * 32, 256);
+         hipLaunchKernelGGL(exl3_moe_dec_had_gu, dim3(blocks), dim3(256), 0, stream,
+@@ -856,19 +957,35 @@ void exl3_rocm_moe_decode
+             (half*) yh.data_ptr(), Hi, S, top_k, E);
+     }
+     // 2. gate|up GEMV, 2S slots
++    if (stages & 2)
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) gu_trellis.data_ptr(), (const uintptr_t*) gu_svh.data_ptr(),
+         sel_p, nullptr, (const half*) yh.data_ptr(), gu.data_ptr(), Hi, I, S, E, 1, 2 * S, top_k,
+         (int) K_gu, (int) cb_gu, false, device, stream);
+     // 3. activation + down input rotation
++    if (stages & 4)
+     {
+         int blocks = CEIL_DIVIDE(S * (I / 128) * 32, 256);
+         hipLaunchKernelGGL(exl3_moe_dec_had_act, dim3(blocks), dim3(256), 0, stream,
+             (const half*) gu.data_ptr(), sel_p, (const uintptr_t*) d_suh.data_ptr(),
+-            (half*) a_had.data_ptr(), I, S, (float) act_limit);
++            (half*) a_had.data_ptr(), I, S, (float) act_limit, (int) act, (float) act_limit2);
+     }
+     // 4. down GEMV, weighted, grouped per token
++    if (stages & 8)
+     exl3_moe_dec_launch_dot(pb, (const uintptr_t*) d_trellis.data_ptr(), (const uintptr_t*) d_svh.data_ptr(),
+         sel_p, (const half*) weights.data_ptr(), (const half*) a_had.data_ptr(), out.data_ptr(), I, Ho, S, 0, bsz,
+         S, top_k, (int) K_d, (int) cb_d, true, device, stream);
+     cuda_check(cudaPeekAtLastError());
+ }
++
++void exl3_rocm_moe_decode
++(
++    const at::Tensor& y, const at::Tensor& sel, const at::Tensor& weights,
++    const at::Tensor& gu_trellis, const at::Tensor& gu_suh, const at::Tensor& gu_svh,
++    const at::Tensor& d_trellis, const at::Tensor& d_suh, const at::Tensor& d_svh,
++    at::Tensor& yh, at::Tensor& gu, at::Tensor& a_had, at::Tensor& out,
++    int64_t K_gu, int64_t cb_gu, int64_t K_d, int64_t cb_d, double act_limit
++)
++{
++    exl3_rocm_moe_decode_act(y, sel, weights, gu_trellis, gu_suh, gu_svh, d_trellis, d_suh, d_svh,
++                             yh, gu, a_had, out, K_gu, cb_gu, K_d, cb_d, act_limit, 0, 0.0);
++}
+diff --git a/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_decode_rdna.cuh b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_decode_rdna.cuh
+new file mode 100644
+index 00000000..136e9b32
+--- /dev/null
++++ b/exllamav3/exllamav3_ext/rocm/quant/exl3_moe_decode_rdna.cuh
+@@ -0,0 +1,29 @@
++#pragma once
++
++// exl3_rocm_moe_decode with the activation selectable (exl3_gemv_multirow_rdna.cu):
++// act 0 = SiLU (act_limit clamp, act_mul_kernel_h semantics), act 1 = Inkling2 softcapped SwiGLU
++// softcap(g, act_limit) * sigmoid(g) * softcap(u, act_limit2), the coop kernel's act_softcap_swiglu
++#include <ATen/ATen.h>
++void exl3_rocm_moe_decode_act
++(
++    const at::Tensor& y,
++    const at::Tensor& sel,
++    const at::Tensor& weights,
++    const at::Tensor& gu_trellis,
++    const at::Tensor& gu_suh,
++    const at::Tensor& gu_svh,
++    const at::Tensor& d_trellis,
++    const at::Tensor& d_suh,
++    const at::Tensor& d_svh,
++    at::Tensor& yh,
++    at::Tensor& gu,
++    at::Tensor& a_had,
++    at::Tensor& out,
++    int64_t K_gu,
++    int64_t cb_gu,
++    int64_t K_d,
++    int64_t cb_d,
++    double act_limit,
++    int64_t act,
++    double act_limit2
++);
+diff --git a/exllamav3/modules/block_sparse_mlp.py b/exllamav3/modules/block_sparse_mlp.py
+index 4594155c..d0640be9 100644
+--- a/exllamav3/modules/block_sparse_mlp.py
++++ b/exllamav3/modules/block_sparse_mlp.py
+@@ -74,6 +74,9 @@ _routing_check = os.environ.get("EXL3_TP_ROUTING_CHECK", "0") != "0"
+ # Shared expert as a one-expert fused decode launch (see BC_BlockSparseMLP::sh_coop); 0 keeps the
+ # three-launch BC_GatedMLP graph
+ _moe_shared_coop = os.environ.get("EXL3_MOE_SHARED_COOP", "1") != "0"
++# ROCm: the softcapped SwiGLU on the four-launch RDNA decode (BC_BlockSparseMLP::run_bszN_rdna, read by the
++# extension at load); its gate|up rotation scratch holds 2 * bsz * top_k rows
++_rocm_moe_softcap = os.environ.get("EXL3_ROCM_MOE_SOFTCAP", "0") not in ("", "0")
+ 
+ # Router types whose selection runs entirely on the deterministic ext paths (routing_gemm.cu +
+ # fixed-order top-k with FMA-only activations), so under tensor parallelism every rank can route
+@@ -603,7 +606,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
+         # second entry under the same name would silently double memory forever)
+         bszn_rows = MAX_BSZN * numex
+ 
+-        temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, bszn_rows), Hi), torch.half, "moe1_temp_hidden")
++        hid_rows = max(TEMP_ROWS_GRAPH * 2, bszn_rows)
++        if _rocm_moe_softcap:
++            hid_rows = max(hid_rows, 2 * bszn_rows)
++        temp_hidden = g_tensor_cache.get(device, (hid_rows, Hi), torch.half, "moe1_temp_hidden")
+         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
+         temp_activa = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH, bszn_rows), I), torch.half, "moe1_temp_activa")
+         temp_output = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH, bszn_rows), Ho), torch.float, "moe1_temp_output")

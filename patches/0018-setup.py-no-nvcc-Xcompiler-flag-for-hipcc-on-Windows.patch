@@ -1,0 +1,24 @@
+From d6035ff6e1dabfac6801f7d4719862f49a5b7354 Mon Sep 17 00:00:00 2001
+From: hermes <h@local>
+Date: Sat, 17 Oct 2026 20:45:03 +0800
+Subject: [PATCH 18/27] setup.py: no nvcc -Xcompiler flag for hipcc on Windows
+
+---
+ setup.py | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/setup.py b/setup.py
+index ffcc86c0..f0b37541 100644
+--- a/setup.py
++++ b/setup.py
+@@ -39,7 +39,9 @@ if windows:
+     # No -std flags here: torch's cpp_extension appends its own (unconditionally on the Windows
+     # nvcc path), and a second -std argument is a fatal nvcc error, not an override.
+     extra_cflags += ["/Ox", "/Zc:preprocessor", "/DWIN32_LEAN_AND_MEAN", "/DNOMINMAX"]
+-    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX", "-Xcompiler=/Zc:preprocessor"]
++    extra_cuda_cflags += ["-DWIN32_LEAN_AND_MEAN", "-DNOMINMAX"]
++    if not (torch and torch_version.hip):
++        extra_cuda_cflags += ["-Xcompiler=/Zc:preprocessor"]
+     if ext_debug:
+         extra_cflags += ["/Zi"]
+         extra_cuda_cflags += []

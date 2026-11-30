@@ -1,0 +1,42 @@
+From 5489e3d1f751fdeea651e4b51bc9e825539ff671 Mon Sep 17 00:00:00 2001
+From: hermes <h@local>
+Date: Sat, 17 Oct 2026 21:40:53 +0800
+Subject: [PATCH 20/27] setup.py: link clang compiler-rt builtins on Windows
+ ROCm builds
+
+---
+ setup.py | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/setup.py b/setup.py
+index aaeae2ec..f1c30543 100644
+--- a/setup.py
++++ b/setup.py
+@@ -1,3 +1,4 @@
++import glob
+ import importlib.util
+ import os
+ 
+@@ -89,6 +90,14 @@ if hip:
+ # The ROCm extension calls hipBLAS directly (hgemm.cu, graph.cu)
+ libraries = ["hipblas"] if hip else ["cublas"] if windows else []
+ 
++# Windows ROCm: half/float conversions in host code call compiler-rt (__truncsfhf2 etc.), which MSVC's
++# linker does not pull in by itself; link the builtins archive that ships with the SDK's clang
++extra_link_args = []
++if hip and windows:
++    _rt = sorted(glob.glob(os.path.join(cpp_extension.ROCM_HOME or "", "lib", "llvm", "lib", "clang", "*", "lib", "windows", "clang_rt.builtins-x86_64.lib")))
++    if _rt:
++        extra_link_args.append(_rt[-1])
++
+ setup_kwargs = (
+     {
+         "ext_modules": [
+@@ -97,6 +106,7 @@ setup_kwargs = (
+                 sources,
+                 extra_compile_args=extra_compile_args,
+                 libraries=libraries,
++                extra_link_args=extra_link_args,
+             )
+         ],
+         "cmdclass": {"build_ext": cpp_extension.BuildExtension},

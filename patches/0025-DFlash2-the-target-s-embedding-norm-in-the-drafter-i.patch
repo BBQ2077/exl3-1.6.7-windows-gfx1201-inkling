@@ -1,0 +1,53 @@
+From 3826fc227f35603150910f91399ea51c7d7bac4c Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Mon, 30 Nov 2026 10:04:17 +0800
+Subject: [PATCH 25/27] DFlash2: the target's embedding norm in the drafter
+ input (Inkling 2)
+
+---
+ exllamav3/architecture/dflash2.py         | 6 ++++++
+ exllamav3/modules/arch_specific/dflash.py | 6 ++++++
+ 2 files changed, 12 insertions(+)
+
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 27fd6b69..b648d6a8 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -267,6 +267,12 @@ class DFlash2Model(Model):
+         elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                for layer_id in self.config.target_layer_ids):
+             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
++        # The drafter reads the target's input embedding: on a target with an embedding norm after the table
++        # (Inkling 2), that is the normed row
++        embed_norm = target.modules[1] if len(target.modules) > 1 else None
++        self.input_layer.embed_modules = 2 if (
++            isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith(".embed_norm")
++        ) else 1
+         self.attached_model = weakref.ref(target)
+         self.input_layer.attached_model = weakref.ref(target)
+ 
+diff --git a/exllamav3/modules/arch_specific/dflash.py b/exllamav3/modules/arch_specific/dflash.py
+index 4c4ab06a..752b4124 100644
+--- a/exllamav3/modules/arch_specific/dflash.py
++++ b/exllamav3/modules/arch_specific/dflash.py
+@@ -12,6 +12,9 @@ class DFlashInputLayer(Module):
+ 
+     # Class-level so it also exists on instances built without __init__ (tests)
+     mask_embedding = None
++    # Leading target modules that make its input embedding: the table, plus an embedding norm on targets that
++    # have one (Inkling 2), set by the drafter's attach_to()
++    embed_modules = 1
+ 
+     def __init__(
+         self,
+@@ -120,7 +123,10 @@ class DFlashInputLayer(Module):
+         x = torch.cat((x, noise_mask), dim = -1)
+         if not self.attached_model().loaded_tp:
+             x = self.attached_model().modules[0].forward(x, params)
++            for m in self.attached_model().modules[1:self.embed_modules]:
++                x = m.forward(m.prepare_for_device(x, {}), {})
+         else:
++            assert self.embed_modules == 1, "DFlash: an embedding norm on a tensor-parallel target is not implemented"
+             x = self.attached_model().tp_producer.send(x)
+             x = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (x, params))
+         if self.input_embedding_scale != 1.0:

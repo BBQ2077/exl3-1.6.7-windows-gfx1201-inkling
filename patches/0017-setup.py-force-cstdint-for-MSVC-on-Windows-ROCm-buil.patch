@@ -1,0 +1,24 @@
+From 981cbac0d12985da69e04647c1ba477b91036e79 Mon Sep 17 00:00:00 2001
+From: hermes <h@local>
+Date: Sat, 17 Oct 2026 20:43:05 +0800
+Subject: [PATCH 17/27] setup.py: force <cstdint> for MSVC on Windows ROCm
+ builds
+
+---
+ setup.py | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/setup.py b/setup.py
+index 56a9ad10..ffcc86c0 100644
+--- a/setup.py
++++ b/setup.py
+@@ -73,6 +73,9 @@ sources = [
+ 
+ if hip:
+     cuda_flags.use_rocm_sdk_devel(cpp_extension)
++    if windows:
++        # HIP headers name std::int32_t etc. without including <cstdint> themselves
++        extra_cflags += ["/FIcstdint"]
+     extra_cflags += cuda_flags.hip_include_flags(sources_dir)
+     extra_cuda_cflags += cuda_flags.hip_include_flags(sources_dir)
+ 

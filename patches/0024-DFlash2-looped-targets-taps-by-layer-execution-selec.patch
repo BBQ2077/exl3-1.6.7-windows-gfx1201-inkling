@@ -1,0 +1,139 @@
+From f4aba68cdea8c09bf710a8570c704bb6fc914ca0 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Mon, 30 Nov 2026 09:06:11 +0800
+Subject: [PATCH 24/27] DFlash2: looped targets (taps by layer execution),
+ selector_softcap_mode, unpadded head width
+
+---
+ exllamav3/architecture/dflash2.py | 62 ++++++++++++++++++++++++++++---
+ 1 file changed, 56 insertions(+), 6 deletions(-)
+
+diff --git a/exllamav3/architecture/dflash2.py b/exllamav3/architecture/dflash2.py
+index 8884b1b0..27fd6b69 100644
+--- a/exllamav3/architecture/dflash2.py
++++ b/exllamav3/architecture/dflash2.py
+@@ -68,6 +68,12 @@ class DFlash2Config(DFlashConfig):
+             [float, int], ["dflash_config->output_multiplier", "output_multiplier"], 1.0))
+         self.final_logit_softcapping = float(self.read_cfg(
+             [float, int], ["dflash_config->final_logit_softcapping", "final_logit_softcapping"], 0.0))
++        # Where the reference applies the softcap: to the head's logits ("before_correction", the behavior
++        # without the key) or to the candidate scores after the predecessor correction ("after_correction")
++        self.selector_softcap_mode = self.read_cfg(
++            str, ["dflash_config->selector_softcap_mode", "selector_softcap_mode"], "before_correction")
++        assert self.selector_softcap_mode in ("before_correction", "after_correction"), \
++            "DFlash2 selector_softcap_mode must be before_correction or after_correction"
+         assert 0 < self.conv_kernel_size <= self.block_size, \
+             "DFlash2 conv_kernel_size must be positive and no larger than block_size"
+         assert self.conv_group_size > 0 and self.hidden_size % self.conv_group_size == 0, \
+@@ -236,6 +242,7 @@ class DFlash2Model(Model):
+         self.draft_verifier_params.update({
+             "export_state_layers": set(config.target_layer_ids),
+         })
++        self.default_verifier_params = dict(self.draft_verifier_params)
+ 
+ 
+     def attach_to(self, target):
+@@ -253,13 +260,45 @@ class DFlash2Model(Model):
+             raise ValueError("DFlash2 mask_token_id is outside the target vocabulary")
+         if target.logit_layer_idx is None:
+             raise ValueError("DFlash2 target has no compatible LM head")
+-        if any(not 0 <= layer_id < target.config.num_hidden_layers
++        self.draft_verifier_params = dict(self.default_verifier_params)
++        visits = target.layer_map()
++        if visits:
++            self.draft_verifier_params.update(self._looped_taps(target, visits))
++        elif any(not 0 <= layer_id < target.config.num_hidden_layers
+                for layer_id in self.config.target_layer_ids):
+             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
+         self.attached_model = weakref.ref(target)
+         self.input_layer.attached_model = weakref.ref(target)
+ 
+ 
++    def _looped_taps(self, target, visits: list[int]) -> dict:
++        """
++        Taps of a target that runs layers more than once (a layer map, e.g. Inkling 2's loop). The checkpoint
++        counts layer executions, as the target's own drafter does (read_inkling2_mtp_config): tap v is the
++        state entering execution v, i.e. the export of execution v - 1, and v == len(visits) is the output of
++        the final norm. Exported as (layer, instance) pairs and the norm's key, in execution order, which is
++        the ascending order of the ids the encoder expects.
++        """
++        ids = sorted(self.config.target_layer_ids)
++        n = len(visits)
++        if any(not 1 <= v <= n for v in ids):
++            raise ValueError(f"DFlash2 target_layer_ids must be layer executions 1..{n} on a looped target")
++        layers = set()
++        for v in ids:
++            if v == n:
++                continue
++            if visits[:v].count(visits[v]) and visits[v - 1] != visits[v] - 1:
++                raise ValueError("DFlash2: a tap at the start of a repeated pass is not implemented")
++            layers.add((visits[v - 1], visits[:v - 1].count(visits[v - 1])))
++        params = {"export_state_layers": layers}
++        if n in ids:
++            norm = target.modules[target.logit_layer_idx - 1]
++            if not isinstance(norm, RMSNorm):
++                raise ValueError("DFlash2: the target's head has no final norm to tap")
++            params["export_state_norm_keys"] = {norm.key}
++        return params
++
++
+     def update_kv_from_target(
+         self,
+         target_hidden: list,
+@@ -282,6 +321,10 @@ class DFlash2Model(Model):
+         target verifier still samples normally and accepts only exact matches."""
+         target = self.attached_model()
+         dev = self.selector.device
++        # after_correction: the scores are capped after the predecessor correction. tanh is monotonic, so the
++        # greedy walk over the uncapped scores lands where the capped ones put it; the head runs uncapped
++        after = self.config.selector_softcap_mode == "after_correction"
++        softcap = 0.0 if after else (self.config.final_logit_softcapping or 0.0)
+         # The generator stages the block ids in pinned memory: upload without a host sync
+         anchor = get_for_device(params, "dflash2_anchor_ids", dev)[:, -1]
+         export_conf = params.get("export_draft_conf", False)
+@@ -292,7 +335,7 @@ class DFlash2Model(Model):
+             staged = target.tp_producer.send(state[:, 1:].half())
+             unary, cands = target.tp_dispatch_lm_head_topk(
+                 (staged, {}), self.selector.top_k,
+-                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
++                scale = self.config.output_multiplier, softcap = softcap,
+             )
+             out, confidence = self.selector.walk_candidates(
+                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+@@ -309,7 +352,7 @@ class DFlash2Model(Model):
+             # Draft-only sparse vocabulary subset: its top-k candidates go through the same selector walk
+             unary, cands = sh.topk(
+                 lm.prepare_for_device(state[:, 1:].half(), params), self.selector.top_k,
+-                scale = self.config.output_multiplier, softcap = self.config.final_logit_softcapping or 0.0,
++                scale = self.config.output_multiplier, softcap = softcap,
+             )
+             out, confidence = self.selector.walk_candidates(
+                 to_device(state[:, 1:], dev), to_device(unary, dev), to_device(cands, dev), anchor,
+@@ -319,7 +362,14 @@ class DFlash2Model(Model):
+                 params["draft_conf"] = confidence
+             return out
+         logits = lm.prepare_for_device(state.half(), params)
+-        logits = lm.forward(logits, params)
++        head_cap = getattr(lm, "softcap", 0.0)
++        if after and head_cap:
++            lm.softcap = 0.0
++        try:
++            logits = lm.forward(logits, params)
++        finally:
++            if after and head_cap:
++                lm.softcap = head_cap
+         if flag == "probe":
+             full_ids = torch.argmax(logits[:, 1:, :target.config.vocab_size], dim = -1)
+             sparse_ids, _ = sh.argmax(lm.prepare_for_device(state[:, 1:].half(), params))
+@@ -332,9 +382,9 @@ class DFlash2Model(Model):
+         out, confidence = self.selector.walk_block(
+             to_device(state[:, 1:], dev), to_device(logits[:, 1:], dev), anchor,
+             return_confidence = export_conf,
+-            vocab_size = target.config.vocab_size,
++            vocab_size = getattr(target.config, "unpadded_vocab_size", target.config.vocab_size),
+             scale = self.config.output_multiplier,
+-            softcap = self.config.final_logit_softcapping,
++            softcap = softcap,
+         )
+         if export_conf:
+             params["draft_conf"] = confidence

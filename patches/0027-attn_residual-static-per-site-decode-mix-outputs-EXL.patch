@@ -1,0 +1,98 @@
+From 1c8e76e96ad11a446270910f0590353836d84005 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Mon, 30 Nov 2026 14:22:09 +0800
+Subject: [PATCH 27/27] attn_residual: static per-site decode mix outputs
+ (EXL3_AR_FAST)
+
+---
+ doc/env_vars.md                    |  8 ++++++++
+ exllamav3/modules/attn_residual.py | 24 ++++++++++++++++++++++++
+ 2 files changed, 32 insertions(+)
+
+diff --git a/doc/env_vars.md b/doc/env_vars.md
+index 54a60783..bfea4871 100644
+--- a/doc/env_vars.md
++++ b/doc/env_vars.md
+@@ -127,6 +127,14 @@ Bit mask of the four launches of the RDNA MoE decode (1 input rotation, 2 gate|u
+ down rotation, 8 down GEMV), for per-stage timing only; any value other than 15 gives wrong outputs. The
+ op reads this, `EXL3_GEMV_TILES_T`, `EXL3_GEMV_SPLITK_WARPS` and the GEMV core selection once per process.
+ 
++### `EXL3_AR_FAST` (default: `0`)
++
++Decode-sized attention-residual mixes (Inkling 2, `modules/attn_residual.py`, up to 8 x 16 rows) write a
++static fp16 output per site, row shape and layer instance, and call the site's `BC_AttnResidual.mix`
++directly, instead of allocating the output and scratch each call. Same outputs. RX 9070, Inkling-2-Mini
++sc_3.10bpw with HIP graphs: host time of `mix_norm` 44 -> 25 us per call, 56 -> 62 tok/s without a draft.
++Read at import.
++
+ ### `EXL3_HC_FOLD` (default: `0` on CUDA, `1` on ROCm)
+ 
+ Launch-count folds for the mHC hyper-connection sites (DeepSeek V4, GLM 5.3) at decode row counts
+diff --git a/exllamav3/modules/attn_residual.py b/exllamav3/modules/attn_residual.py
+index 0381cf2a..a9a3b656 100644
+--- a/exllamav3/modules/attn_residual.py
++++ b/exllamav3/modules/attn_residual.py
+@@ -1,5 +1,6 @@
+ from __future__ import annotations
+ from typing_extensions import override
++import os
+ import torch
+ from ..model.config import Config
+ from ..util.tensor import to2, get_for_device, g_tensor_cache
+@@ -39,6 +40,9 @@ NUM_PREV = 2
+ # Decode-sized steps run each half of a site as one call (ext.BC_AttnResidual)
+ BC_MAX_BSZ = 8
+ BC_MAX_QLEN = 16
++# Decode-sized mixes write a static output per site and shape (AttnResidual._bc_fast_entry) instead of a new one
++# per call
++_AR_FAST = os.environ.get("EXL3_AR_FAST", "0") not in ("", "0")
+ 
+ 
+ def stack_slots(max_blocks: int) -> int:
+@@ -212,6 +216,7 @@ class AttnResidual(Module):
+         self.gate_w = None              # down (gates, rank, 2 * hidden), forget, gain (gates, rank, hidden) fp32
+         self.bc = None
+         self.bc_scratch = {}
++        self.bc_fast = {}
+ 
+     @override
+     def optimizer_targets(self):
+@@ -251,6 +256,7 @@ class AttnResidual(Module):
+         self.gate_w = None
+         self.bc = None
+         self.bc_scratch = {}
++        self.bc_fast = {}
+         self.stored = {}
+ 
+     @override
+@@ -349,12 +355,30 @@ class AttnResidual(Module):
+         bc.mix(x, y, later_pass, self._bc_scratch(bc, bsz * seq_len) if later_pass else None)
+         return y
+ 
++    def _bc_fast_entry(self, x: torch.Tensor, k: tuple, later_pass: bool) -> tuple:
++        """(mix call, output, scratch, the sublayer's input: one (bsz, seq, hidden) view or a tuple of them) for
++        decode-sized mixes of shape and layer instance k = (bsz, seq, instance). The site's sublayer reads the
++        output before the instance mixes again, in stream order, so one output per site and key serves every
++        step"""
++        bsz, seq_len = k[:2]
++        bc = self._bc_site()
++        roles = len(self.gates) if later_pass else self.queries.shape[0]
++        y = torch.empty((roles, bsz, seq_len, self.hidden_size), dtype = torch.half, device = x.device)
++        sc = self._bc_scratch(bc, bsz * seq_len) if later_pass else None
++        e = self.bc_fast[k] = (bc.mix, y, sc, y[0] if roles == 1 else tuple(y.unbind(0)))
++        return e
++
+     def _mix_norm_kernel(self, x: torch.Tensor, params: dict, later_pass: bool):
+         """mix_norm in one launch, four on a later pass of a loop: one (bsz, seq, hidden) fp16 input, or a
+         tuple of them, one per role"""
+         bsz, seq_len = x.shape[:2]
+         rows = bsz * seq_len
+         if bsz <= BC_MAX_BSZ and seq_len <= BC_MAX_QLEN:
++            if _AR_FAST:
++                k = (bsz, seq_len, params.get("layer_instance") or 0)
++                e = self.bc_fast.get(k) or self._bc_fast_entry(x, k, later_pass)
++                e[0](x, e[1], later_pass, e[2])
++                return e[3]
+             y = self._bc_mix(x, later_pass, True)
+             return y[0] if y.shape[0] == 1 else tuple(y.unbind(0))
+         self._norm_weights()
