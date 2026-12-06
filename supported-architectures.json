@@ -72,6 +72,7 @@
     "Qwen3_5MoeForCausalLM",
     "Qwen3_5MoeForConditionalGeneration",
     "Qwen4ExpForConditionalGeneration",
+    "Qwen4MoeForConditionalGeneration",
     "SeedOssForCausalLM",
     "SmolLM3ForCausalLM",
     "SolarOpenForCausalLM",

@@ -58,7 +58,7 @@ from .qwen2 import Qwen2Model
 from .qwen2_5_vl import Qwen2_5VLModel
 from .qwen3 import Qwen3Model
 from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
-from .qwen4_exp import Qwen4ExpModel
+from .qwen4_exp import Qwen4ExpModel, Qwen4ExpConfig
 from .qwen3_moe import Qwen3MoeModel
 from .qwen3_next import Qwen3NextModel
 from .qwen3_vl import Qwen3VLModel
@@ -155,6 +155,17 @@ ARCHITECTURES = {
         Step3_7Model,
     ]
 }
+
+class Qwen4MoeConfig(Qwen4ExpConfig):
+    arch_string = "Qwen4MoeForConditionalGeneration"
+
+
+ARCHITECTURES[Qwen4MoeConfig.arch_string] = {
+    "architecture": Qwen4MoeConfig.arch_string,
+    "config_class": Qwen4MoeConfig,
+    "model_class": Qwen4ExpModel,
+}
+
 
 def get_architectures():
     return ARCHITECTURES

@@ -1,0 +1,104 @@
+From cf5ffa1504705721912574a1cfdea7ae535fcb43 Mon Sep 17 00:00:00 2001
+From: hermes <hermes@local>
+Date: Sun, 6 Dec 2026 12:11:47 +0800
+Subject: [PATCH 28/28] qwen4: load Qwen4MoeForConditionalGeneration
+ checkpoints
+
+Qwen4MoeForConditionalGeneration is an alias of the Qwen4Exp model (only the
+config defaults differ, and released checkpoints set every value explicitly).
+The vision tower accepts model_type qwen4_moe_vision. Hyper-connection mix
+projections stored EXL3-quantized (.trellis/.suh/.svh with mcg or mul1
+codebook) are dequantized to fp16 at load.
+---
+ exllamav3/architecture/architectures.py | 13 +++++++++++-
+ exllamav3/architecture/qwen3_vl.py      |  1 +
+ exllamav3/modules/hyperconnections.py   | 27 +++++++++++++++++++++++--
+ 3 files changed, 38 insertions(+), 3 deletions(-)
+
+diff --git a/exllamav3/architecture/architectures.py b/exllamav3/architecture/architectures.py
+index 9aef2c9..8e6072d 100644
+--- a/exllamav3/architecture/architectures.py
++++ b/exllamav3/architecture/architectures.py
+@@ -58,7 +58,7 @@ from .qwen2 import Qwen2Model
+ from .qwen2_5_vl import Qwen2_5VLModel
+ from .qwen3 import Qwen3Model
+ from .qwen3_5 import Qwen3_5Model, Qwen3_5MoeModel, Qwen3_5VLModel, Qwen3_5VLMoeModel
+-from .qwen4_exp import Qwen4ExpModel
++from .qwen4_exp import Qwen4ExpModel, Qwen4ExpConfig
+ from .qwen3_moe import Qwen3MoeModel
+ from .qwen3_next import Qwen3NextModel
+ from .qwen3_vl import Qwen3VLModel
+@@ -156,5 +156,16 @@ ARCHITECTURES = {
+     ]
+ }
+ 
++class Qwen4MoeConfig(Qwen4ExpConfig):
++    arch_string = "Qwen4MoeForConditionalGeneration"
++
++
++ARCHITECTURES[Qwen4MoeConfig.arch_string] = {
++    "architecture": Qwen4MoeConfig.arch_string,
++    "config_class": Qwen4MoeConfig,
++    "model_class": Qwen4ExpModel,
++}
++
++
+ def get_architectures():
+     return ARCHITECTURES
+diff --git a/exllamav3/architecture/qwen3_vl.py b/exllamav3/architecture/qwen3_vl.py
+index 7bdefb4..6590ac6 100644
+--- a/exllamav3/architecture/qwen3_vl.py
++++ b/exllamav3/architecture/qwen3_vl.py
+@@ -112,6 +112,7 @@ def read_qwen3_vl_vision_config(config_dict: dict):
+         "qwen3_5_moe_vision",
+         "qwen4_exp",
+         "qwen4_exp_vision",
++        "qwen4_moe_vision",
+     ]
+     assert v.model_type in model_types, \
+         f"Expected vision_config->model_type to be one of {model_types}"
+diff --git a/exllamav3/modules/hyperconnections.py b/exllamav3/modules/hyperconnections.py
+index 6990750..61266dc 100644
+--- a/exllamav3/modules/hyperconnections.py
++++ b/exllamav3/modules/hyperconnections.py
+@@ -488,12 +488,35 @@ class GatedResidual(Module):
+         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
+         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
+         # loader's slab blocks or the dead copies stay resident
+-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
+-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
++        down = self._mix_weight("input_mix_weight_down", device)
++        up = self._mix_weight("input_mix_weight_up", device)
+         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
+                                 no_defer = True, arena = False) if self.use_combine else None
+         self._prepare(down, up, inject, keep_source_weights)
+ 
++    def _mix_weight(self, name: str, device: torch.device) -> torch.Tensor:
++        """{key}.{name}.weight in checkpoint orientation (out, in). Checkpoints that store the mix
++        projections EXL3-quantized (.trellis/.suh/.svh/.mcg) are dequantized to fp16 here."""
++        stc = self.config.stc
++        key = f"{self.key}.{name}"
++        w = stc.get_tensor(key + ".weight", device, optional = True, no_defer = True, arena = False)
++        if w is not None:
++            return w
++        from .quant import LinearEXL3
++        from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
++        suh = stc.get_tensor(key + ".suh", device, optional = True, no_defer = True, arena = False)
++        svh = stc.get_tensor(key + ".svh", device, optional = True, no_defer = True, arena = False)
++        trellis = stc.get_tensor(key + ".trellis", device, no_defer = True, arena = False)
++        mcg = stc.get_codebook_marker(key + ".mcg", codebook_mcg_mult)
++        mul1 = stc.get_codebook_marker(key + ".mul1", codebook_mul1_mult)
++        in_features = suh.numel() if suh is not None else trellis.shape[0] * 16
++        out_features = svh.numel() if svh is not None else trellis.shape[1] * 16
++        lin = LinearEXL3(
++            self.config, in_features, out_features, None, None, None,
++            suh, svh, trellis, mcg, mul1, None, None, False, key,
++        )
++        return lin.get_weight_tensor().t().contiguous()
++
+     def _prepare(self, down, up, inject, keep_source_weights: bool = False):
+         # Derived buffers are deduplicated: down/inject live as views of proj_h, up is kept in
+         # its checkpoint orientation (the GEMM path transposes by view) only while the sources
+-- 
+2.51.0.windows.2
+

@@ -4,6 +4,7 @@
 
 - 內附 CPython 3.12.0、PyTorch `2.13.0+rocm10.1.0`（AMD TheRock）、Triton Windows `3.7.1.post27`、ROCm 10.1 執行庫。
 - ExLlamaV3 dev（1.6.7，含 Inkling 2 循環架構與 MTP）的 C++／HIP 擴充已針對 `gfx1201` 預先編譯（`native/exllamav3_ext.pyd`）。
+- Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）可載入；MoE 專家可放 CPU（`-mcl`／`-mcs`），16 GB 卡跑 3.65bpw、Context 98K、MTP：生成約 55 tok/s、填充約 550 tok/s。
 - `server.py`：OpenAI 相容 API 伺服器，附 llama.cpp 網頁介面，支援思考模式、工具呼叫、DFlash2 投機解碼、多輪前文快取、看圖。
 - 推薦搭配 **[GGUFRun](https://github.com/BBQ2077/GGUFRun)** 使用：在圖形介面選模型、調參數、一鍵啟動。
 - 可同時處理多個請求（`--parallel` 1～8，預設 2）：每一路有自己的串流、可各自取消，主模型與草稿各只載一份。
@@ -41,7 +42,7 @@ ExLlamaV3 的 HIP 核心是針對 `gfx1201` 預先編譯的。啟動時偵測到
 | `EXL3-1.6.7-gfx1201-inkling-B-app-*.zip` | 程式本體：ExLlamaV3、預編譯核心、`server.py`、網頁介面、測試 | 約 30 MB | 每次更新 |
 
 更新時通常只要下載新的 B 包覆蓋舊檔；Release 說明會註明要搭配哪一版 A 包。
-目前最新的是 A、B 包 `v2026.11.30`。
+目前最新的是 B 包 `v2026.12.06`，搭配 A 包 `v2026.11.30`。
 
 B 包的內容和本倉庫的檔案相同，所以也可以直接 `git clone` 本倉庫代替 B 包，再把 A 包解壓進 clone 下來的資料夾（`python/` 已列在 `.gitignore`）；之後用 `git pull` 更新。
 
@@ -152,9 +153,66 @@ CPU 時脈浮動，同一設定兩次可差 10%。下表是 MoE 修正後、上�
 - 思考強度由 `--reasoning-effort`（或請求的 `reasoning_effort`）控制：`none`／`minimal`／`low`／`medium`／`high`／`xhigh`／`max` 或 0～0.99，預設 0.9。關閉思考時送 `none`（level 0）；模型在最低強度仍會簡短思考（官方模型卡也這樣寫）。
 - 回應的 `reasoning_content`／`content`／`tool_calls` 由 `server.py` 依 Inkling 的訊息標記（`<|content_thinking|>`、`<|content_text|>`、`<|content_invoke_tool_json|>`）拆出。
 
+### Qwen4-35B-A3B（MoE，專家可放 CPU）
+
+模型：[turboderp/Qwen4-35B-A3B-exl3](https://huggingface.co/turboderp/Qwen4-35B-A3B-exl3) 的 `3.65bpw_h5_ng8` 分支（磁碟 38.8 GB，含 MTP 草稿頭與視覺塔）。其中 19.4 GiB 是 n-gram 查表（`ngram_embedding.safetensors`），預設從硬碟逐次讀，不佔顯存也不佔 RAM。
+
+```bat
+hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --local-dir LLM-MODELS-EXL3\Qwen4-35B-A3B-exl3-3.65bpw_h5_ng8
+```
+
+模型卡寫需要 ExLlamaV3 1.7.0；這套 runtime 由 `patches/0028` 把 `Qwen4MoeForConditionalGeneration` 接到 1.6.7 的 Qwen4Exp 實作（1.7.0 裡兩者只差 config 預設值，這顆的 config 每個值都有明寫），並支援視覺塔 `qwen4_moe_vision`。
+
+**RX 9070 建議設定**（Context 約 100K、Q4 KV、MTP 草稿）：
+
+```bat
+server.cmd -m "D:\GGUFRun\LLM-MODELS-EXL3\Qwen4-35B-A3B-exl3-3.65bpw_h5_ng8" ^
+  -cs 98304 -cq 4 -mcs 80 -mtp -ndt 1 -rcs 0.25 -chunk_size 512 --parallel 1 --thinking on --vision ram
+```
+
+RX 9070 16 GB、Ryzen 7 5700（8 核，AVX2）、32 GB RAM，溫度 1.0／top_p 0.95／top_k 20：
+
+| 測試 | 填充 | 生成 | MTP 草稿接受率 |
+|---|---|---|---|
+| 長提示（5,559 token） | **550 tok/s** | — | — |
+| 繁中短文（生成 1,103 token） | — | **54.8 tok/s** | 69% |
+| 寫程式（生成 1,500 token） | — | **57.6 tok/s** | 71% |
+
+顯存：server 程序專用 14.11 GiB、共用 0.65 GiB（整張卡 15.50 GiB）。CPU 專家佔 RAM 5.37 GB（large pages，鎖在記憶體）。
+
+**`-mcl` 和 `-mcs`**：兩者都只把 routed experts 放 CPU 算，router、norm、shared expert、attention／GDN 層都留在 GPU；權重不會每個 token 來回搬，只傳 activation。
+
+| | `-mcl N` | `-mcs K` |
+|---|---|---|
+| 放 CPU 的專家 | 前 N 層整層 | 每層尾端 K 個（40 層都有） |
+| GPU／CPU | GPU 等 CPU 算完 | 同時算 |
+| 每個 token 同步 | N 次 | 40 次 |
+| MoE GPU 核心 | 其餘層走 RDNA 快路徑 | 40 層都走 coop 核心（較慢） |
+| 實測（3.65bpw＋MTP `-ndt 1`） | `-mcl 12`、32K：生成 43～47、填充 792 tok/s | `-mcs 80`、98K：生成 49～66、填充約 550 tok/s |
+
+- 等量換算：每層 256 個專家，`-mcl 12` ≈ `-mcs 77`（約 4 GiB）。`-mcs` 每加 1 約騰出 53 MiB 顯存。
+- 長文件填充為主用 `-mcl`，聊天生成為主用 `-mcs`。
+- **`-mcs` 動態調度**（預設）：執行中把常用專家換到 GPU、少用的換到 CPU，log 顯示 `(worker, dynamic)`。設 `EXL3_MOE_CPU_SWAP=0` 改成固定（`static`），沒有統計檔時照編號切，CPU 分到的量較多。
+- 動態模式每 4096 個 decode 步、正常卸載或程序結束時，把專家使用統計寫到 `%USERPROFILE%\.cache\exllamav3\expert_stats\`；之後啟動（固定或動態）會照冷熱排好，log 顯示 `placement from saved profile`。
+- CPU 核心只支援 mul1 codebook 的專家（turboderp 這顆是 mul1）；mcg codebook 的量化會顯示 `experts are not mul1, CPU offload skipped`。
+- DFlash2 一次驗 6～8 個 token，搭 `-mcl`／`-mcs` 時 CPU 專家和 coop 核心的成本放大，聊天類比 MTP 慢。
+
+**Q4 KV 實際大小**：40 層裡只有 10 層 full attention 存 KV，每 token 每層 896 B（K、V 各 4 bit＋scale，加 QSA 索引）；MTP 另有 1 層。30 層 GDN 的狀態每路固定約 63 MiB。`-cs` 是每路 context，總量＝路數 × `-cs`。
+
+| 每路 Context | 主模型 KV | MTP KV | GDN 狀態 | 單路合計 | 兩路合計 |
+|---|---|---|---|---|---|
+| 32768 | 280 MiB | 28 MiB | 63 MiB | 371 MiB | 742 MiB |
+| 65536 | 560 MiB | 56 MiB | 63 MiB | 679 MiB | 1,358 MiB |
+| 98304 | 840 MiB | 84 MiB | 63 MiB | 987 MiB | 1,974 MiB |
+| 131072 | 1,120 MiB | 112 MiB | 63 MiB | 1,295 MiB | 2,590 MiB |
+
+- n-gram 查表：查表在 CPU 端做，每個 token 約讀 16 列，讀過的列會留在 Windows 檔案快取。`-ngr` 把整張表載入 RAM，需要表的大小＋2 GiB 可用 RAM（3.65bpw 約 21.4 GiB），32 GB 的機器再加上 CPU 專家就不夠。
+
+**[Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw)**：也能載入（hyper-connection 的 mix 權重是 EXL3 量化，由 0028 在載入時反量化）。專家是 mcg codebook，不能用 `-mcl`／`-mcs`，整顆 GPU 常駐約 12.4 GiB；加上 runtime 開銷，16 GB 卡會溢出約 1.1 GiB 到共用記憶體。實測 MTP `-ndt 1`：生成 43 tok/s、填充約 1,050 tok/s。n-gram 查表 38.1 GiB（BF16，包在主分片裡），`-ngr` 需要 48 GB 以上 RAM。
+
 ### 其他 EXL3 模型
 
-架構列在 `supported-architectures.json` 的 EXL3 模型都能載入。EXL3 的權重和 KV cache 全部放顯卡，**模型大小＋context 必須塞得進顯存**（不能像 GGUF 一樣分層放 CPU）。
+架構列在 `supported-architectures.json` 的 EXL3 模型都能載入。dense 模型的權重和 KV cache 全部放顯卡，**模型大小＋context 必須塞得進顯存**；MoE 模型的專家是 mul1 codebook 時可以用 `-mcl`／`-mcs` 放到 CPU。
 
 ## 不用 GGUFRun：直接使用
 
@@ -318,7 +376,7 @@ DFlash2 3.0bpw 草稿、temp 0.7、同一次啟動先暖機再量；文章題約
 |---|---|
 | `python/` | 內附 Python、PyTorch、ROCm、Triton（A 包） |
 | `app/exllamav3/` | ExLlamaV3 dev 1.6.7（`58ae3027`）加 `patches/` 的原始碼（`app/examples/` 為官方範例與聊天程式） |
-| `patches/` | 相對上游 dev 的 27 個補丁（`git am` 可重建同一份原始碼） |
+| `patches/` | 相對上游 dev 的 28 個補丁（`git am` 可重建同一份原始碼） |
 | `doc/env_vars.md` | 全部 `EXL3_*` 環境變數說明 |
 | `provenance.json` | 版本來源與兩個 `.pyd` 的 SHA-256 |
 | `native/` | 預編譯擴充 `exllamav3_ext.pyd`、`hip_utils.pyd` |

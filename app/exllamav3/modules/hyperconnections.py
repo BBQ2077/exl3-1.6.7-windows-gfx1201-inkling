@@ -488,11 +488,34 @@ class GatedResidual(Module):
         self.norm_w_raw = stc.get_tensor(f"{self.key}.hc_norm.weight", device, no_defer = True)
         # Sources only: _prepare copies them into the kernel layouts, so keep them out of the
         # loader's slab blocks or the dead copies stay resident
-        down = stc.get_tensor(f"{self.key}.input_mix_weight_down.weight", device, no_defer = True, arena = False)
-        up = stc.get_tensor(f"{self.key}.input_mix_weight_up.weight", device, no_defer = True, arena = False)
+        down = self._mix_weight("input_mix_weight_down", device)
+        up = self._mix_weight("input_mix_weight_up", device)
         inject = stc.get_tensor(f"{self.key}.block_inject_weight.weight", device,
                                 no_defer = True, arena = False) if self.use_combine else None
         self._prepare(down, up, inject, keep_source_weights)
+
+    def _mix_weight(self, name: str, device: torch.device) -> torch.Tensor:
+        """{key}.{name}.weight in checkpoint orientation (out, in). Checkpoints that store the mix
+        projections EXL3-quantized (.trellis/.suh/.svh/.mcg) are dequantized to fp16 here."""
+        stc = self.config.stc
+        key = f"{self.key}.{name}"
+        w = stc.get_tensor(key + ".weight", device, optional = True, no_defer = True, arena = False)
+        if w is not None:
+            return w
+        from .quant import LinearEXL3
+        from .quant.exl3_lib.quantize import codebook_mcg_mult, codebook_mul1_mult
+        suh = stc.get_tensor(key + ".suh", device, optional = True, no_defer = True, arena = False)
+        svh = stc.get_tensor(key + ".svh", device, optional = True, no_defer = True, arena = False)
+        trellis = stc.get_tensor(key + ".trellis", device, no_defer = True, arena = False)
+        mcg = stc.get_codebook_marker(key + ".mcg", codebook_mcg_mult)
+        mul1 = stc.get_codebook_marker(key + ".mul1", codebook_mul1_mult)
+        in_features = suh.numel() if suh is not None else trellis.shape[0] * 16
+        out_features = svh.numel() if svh is not None else trellis.shape[1] * 16
+        lin = LinearEXL3(
+            self.config, in_features, out_features, None, None, None,
+            suh, svh, trellis, mcg, mul1, None, None, False, key,
+        )
+        return lin.get_weight_tensor().t().contiguous()
 
     def _prepare(self, down, up, inject, keep_source_weights: bool = False):
         # Derived buffers are deduplicated: down/inject live as views of proj_h, up is kept in

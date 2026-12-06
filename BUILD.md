@@ -1,7 +1,7 @@
 # 重新編譯 `native/exllamav3_ext.pyd`
 
 這套 runtime 的核心來自 ExLlamaV3 **dev**（[`58ae3027`](https://github.com/turboderp-org/exllamav3/commit/58ae3027)，版本號 1.6.7），
-加上 `patches/` 裡的 27 個補丁（RDNA4／Windows 編譯修正與 Inkling 2 加速）。`app/exllamav3/` 就是套完補丁的原始碼，
+加上 `patches/` 裡的 28 個補丁（RDNA4／Windows 編譯修正、Inkling 2 加速與 Qwen4 載入）。`app/exllamav3/` 就是套完補丁的原始碼，
 `native/exllamav3_ext.pyd` 由它編出。
 
 只有改了 `app/exllamav3/exllamav3_ext/` 的 C++／HIP 原始碼，或要換 PyTorch／ROCm 版本時才需要重編；
@@ -19,6 +19,7 @@
 | 0024–0025 | DFlash2 接循環模型（Inkling 2）：tap 依層的執行次序、`selector_softcap_mode`、未補齊的 vocab 寬度；草稿輸入經過主模型的 `embed_norm` |
 | 0026 | RDNA MoE decode 接 softcap SwiGLU（`EXL3_ROCM_MOE_SOFTCAP`），啟動形狀的環境變數每個程序只讀一次，分段遮罩 `EXL3_MOE_DEC_STAGES` |
 | 0027 | attn_residual decode 混合寫入每個 site 的固定輸出（`EXL3_AR_FAST`，只改 Python） |
+| 0028 | Qwen4：`Qwen4MoeForConditionalGeneration` 接 Qwen4Exp 實作、視覺塔 `qwen4_moe_vision`、EXL3 量化的 hyper-connection mix 權重載入時反量化（只改 Python） |
 
 所有新開關在核心層預設關閉，不設定時行為跟上游相同；這套 runtime 要開的在 `runtime.py` 用 `setdefault` 打開（外部設 `0` 可關），見下方「環境變數」。
 
