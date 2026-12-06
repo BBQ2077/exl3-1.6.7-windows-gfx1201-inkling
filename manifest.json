@@ -1,8 +1,8 @@
 {
  "format": 1,
  "version": "v2026.12.06",
- "created_at": "2026-12-06T12:13:05+08:00",
- "payload_bytes": 2422844021,
+ "created_at": "2026-12-06T12:40:32+08:00",
+ "payload_bytes": 2422844190,
  "mutable_paths": [
   "models.json",
   "cache/",
@@ -53284,8 +53284,8 @@
   },
   {
    "path": "README.md",
-   "bytes": 28983,
-   "sha256": "ee3296b047b2febb4f9fab9d031db8f6c3a2839584ab9070b45cf0776d7ea279"
+   "bytes": 29152,
+   "sha256": "b477cd96ae7916d756160fc22b0aacbadf86fbaead0a2a75a9b8526f3c9f6653"
   },
   {
    "path": "runtime.json",

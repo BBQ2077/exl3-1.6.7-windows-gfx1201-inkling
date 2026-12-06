@@ -208,7 +208,7 @@ RX 9070 16 GB、Ryzen 7 5700（8 核，AVX2）、32 GB RAM，溫度 1.0／top_p 
 
 - n-gram 查表：查表在 CPU 端做，每個 token 約讀 16 列，讀過的列會留在 Windows 檔案快取。`-ngr` 把整張表載入 RAM，需要表的大小＋2 GiB 可用 RAM（3.65bpw 約 21.4 GiB），32 GB 的機器再加上 CPU 專家就不夠。
 
-**[Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw)**：也能載入（hyper-connection 的 mix 權重是 EXL3 量化，由 0028 在載入時反量化）。專家是 mcg codebook，不能用 `-mcl`／`-mcs`，整顆 GPU 常駐約 12.4 GiB；加上 runtime 開銷，16 GB 卡會溢出約 1.1 GiB 到共用記憶體。實測 MTP `-ndt 1`：生成 43 tok/s、填充約 1,050 tok/s。n-gram 查表 38.1 GiB（BF16，包在主分片裡），`-ngr` 需要 48 GB 以上 RAM。
+**[Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw)**：也能載入（hyper-connection 的 mix 權重是 EXL3 量化，由 0028 在載入時反量化）。專家是 mcg codebook，不能用 `-mcl`／`-mcs`，整顆 GPU 常駐約 12.4 GiB；加上 runtime 開銷，16 GB 卡會溢出約 1.1 GiB 到共用記憶體。實測 Context 32768、MTP `-ndt 1`、溢出約 1.1 GiB 時：生成 53～59 tok/s（草稿接受率 62～67%）、填充 1,330～1,430 tok/s；生成速度主要跟著草稿接受率變動，接受率 47% 的看圖題約 46 tok/s。n-gram 查表 38.1 GiB（BF16，包在主分片裡），`-ngr` 需要 48 GB 以上 RAM。
 
 ### 其他 EXL3 模型
 
