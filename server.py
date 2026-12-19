@@ -571,6 +571,139 @@ class ReasoningParser:
         return result
 
 
+class RecipientParser:
+    """Muse Glimmer recipient-chain output: a turn is a chain of <|start|>assistant to=<recipient><|message|>...<|eom|>
+    messages. The first header follows the prompt's trailing <|start|>assistant as ' to=self<|message|>'.
+    to=self -> reasoning_content; to=user / to=commentary -> content; to=<function name> (or to=tool) -> a tool call
+    parsed from the message's <atem:function_calls>/<atem:invoke>/<atem:parameter> block. An atem block inside a
+    content message is pulled out as a tool call as well. Tool calls are only produced when the request defined tools.
+    Special tokens split across chunks are held back until complete."""
+    HEADER = re.compile(r'\s*(?:<\|start\|>assistant)?\s*to=([A-Za-z0-9_.\-]+)<\|message\|>')
+    ENDS = ('<|eom|>', '<|eot|>', '<|start|>assistant')
+    OPEN, CLOSE = '<atem:function_calls>', '</atem:function_calls>'
+    INVOKE = re.compile(r'<atem:invoke name="([^"]*)">(.*?)</atem:invoke>', re.S)
+    PARAM = re.compile(r'<atem:parameter name="([^"]*)">(.*?)</atem:parameter>', re.S)
+    HEADER_MAX = 64                                  # longest plausible header before giving up on it
+
+    def __init__(self, schemas=None):
+        self.buffer, self.channel, self.recipient = '', None, ''
+        self.schemas = schemas or None               # {function name: properties}; None = request had no tools
+        self.calls, self.inside, self.block = 0, False, ''
+
+    def _calls_from(self, inner, out):
+        """inner text of one <atem:function_calls> block -> tool_call pieces (returns how many were made)."""
+        made = 0
+        for inv in self.INVOKE.finditer(inner):
+            name = inv.group(1).strip() or self.recipient
+            props = (self.schemas.get(name) or {}) if self.schemas else {}
+            args = {}
+            for p in self.PARAM.finditer(inv.group(2)):
+                key = p.group(1).strip()
+                args[key] = tool_value(p.group(2), props.get(key))
+            out.append(('tool_call', {'index': self.calls, 'id': 'call_' + uuid.uuid4().hex[:24], 'type': 'function',
+                                      'function': {'name': name, 'arguments': json.dumps(args, ensure_ascii=False)}}))
+            self.calls += 1
+            made += 1
+        return made
+
+    def _flush_tool(self, body, out):
+        """A whole to=<function> message body: parse its atem block(s); if none parses, keep the text as content."""
+        if not self.schemas:
+            if body.strip():
+                out.append(('content', body))
+            return
+        made = 0
+        for m in re.finditer(re.escape(self.OPEN) + r'(.*?)' + re.escape(self.CLOSE), body, re.S):
+            made += self._calls_from(m.group(1), out)
+        if not made and body.strip():
+            out.append(('content', body))
+
+    def feed(self, text, final=False):
+        self.buffer += text
+        out = []
+        while True:
+            if self.channel is None:                 # expecting a message header
+                m = self.HEADER.match(self.buffer)
+                if m:
+                    self.recipient = m.group(1)
+                    if os.environ.get('EXL3_PARSER_DEBUG') == '1':
+                        sys.stderr.write(f'[EXL3][PARSER] recipient={self.recipient!r}\n')
+                    self.channel = ('reasoning_content' if self.recipient == 'self' else
+                                    'content' if self.recipient in ('user', 'commentary') else 'tool')
+                    self.buffer = self.buffer[m.end():]
+                    continue
+                if not final and len(self.buffer) < self.HEADER_MAX:
+                    break                            # may still become a header
+                rest = self.buffer.strip()
+                self.buffer = ''
+                if rest and not (rest.startswith('<|') and rest.endswith('|>')):
+                    out.append(('content', rest))    # not a header: keep as plain content
+                if final:
+                    break
+                self.channel = 'content'
+                continue
+            if self.channel == 'tool':               # whole message body goes to the tool-call parser
+                i, cut = -1, ''
+                for tag in self.ENDS:
+                    j = self.buffer.find(tag)
+                    if j >= 0 and (i < 0 or j < i):
+                        i, cut = j, tag
+                if i >= 0:
+                    self._flush_tool(self.buffer[:i], out)
+                    self.buffer = self.buffer[i + len(cut):]
+                    self.channel = None
+                    continue
+                if final:
+                    self._flush_tool(self.buffer, out)
+                    self.buffer, self.channel = '', None
+                    break
+                break                                # hold the body until its message ends
+            if self.channel == 'content' and self.inside:   # inside an atem block embedded in content
+                self.block += self.buffer
+                self.buffer = ''
+                j = self.block.find(self.CLOSE)
+                if j >= 0:
+                    inner, self.buffer = self.block[:j], self.block[j + len(self.CLOSE):]
+                    self.block, self.inside = '', False
+                    if not self._calls_from(inner, out):
+                        out.append(('content', self.OPEN + inner + self.CLOSE))
+                    continue
+                if final:                            # unclosed block: give it back as plain text
+                    out.append(('content', self.OPEN + self.block))
+                    self.block, self.inside = '', False
+                    self.channel = None
+                    break
+                break                                # hold until the closing tag arrives
+            tags = self.ENDS + ((self.OPEN,) if (self.channel == 'content' and self.schemas) else ())
+            hits = [(self.buffer.find(t), t) for t in tags if self.buffer.find(t) >= 0]
+            if hits:
+                j, tag = min(hits, key=lambda x: x[0])
+                if j:
+                    out.append((self.channel, self.buffer[:j]))
+                self.buffer = self.buffer[j + len(tag):]
+                if tag == self.OPEN:
+                    self.inside, self.block = True, ''
+                else:
+                    self.channel = None                  # message ended (or next header's <|start|>assistant consumed)
+                continue
+            if final:
+                if self.buffer:
+                    out.append((self.channel, self.buffer))
+                self.buffer, self.channel = '', None
+                break
+            keep = 0
+            for tag in tags:
+                for n in range(1, min(len(tag), len(self.buffer)) + 1):
+                    if self.buffer.endswith(tag[:n]):
+                        keep = max(keep, n)
+            emit = self.buffer[:-keep] if keep else self.buffer
+            self.buffer = self.buffer[-keep:] if keep else ''
+            if emit:
+                out.append((self.channel, emit))
+            break
+        return out
+
+
 class InklingParser:
     """Inkling 2 output: a chain of messages <|message_model|>[tool name]<|content_TYPE|>...<|end_message|>, closed by
     <|content_model_end_sampling|>. TYPE thinking -> reasoning_content, text -> content, invoke_tool_json -> a tool call
@@ -1143,6 +1276,9 @@ class Engine:
                 mode = 'jinja'
                 # Inkling 2: reasoning is a message type and thinking is driven by the effort level
                 self.inkling = '<|content_thinking|>' in source and 'Thinking effort level' in source
+                # Muse Glimmer family: recipient chain '<|start|>assistant to=self<|message|>...<|eom|>'
+                self.recipient_chain = ('to=self<|message|>' in source and '<|eom|>' in source
+                                        and '<|start|>assistant' in source)
             elif mode == 'jinja':
                 raise ValueError('模型資料夾沒有 chat_template；請改選其他聊天模板')
             else:
@@ -1510,9 +1646,22 @@ class Handler(BaseHTTPRequestHandler):
                 streaming = True
                 event({'role': 'assistant'}, metrics={'response_capacity': capacity})
             inkling = getattr(engine, 'inkling', False)
-            parsed = InklingParser() if inkling else ReasoningParser(implicit)
+            chain = (not inkling) and getattr(engine, 'recipient_chain', False)     # Muse Glimmer recipient chain
+            if inkling:
+                parsed = InklingParser()
+            elif chain:
+                schemas = {}
+                for t in (tools or ()):
+                    fn = t.get('function') if isinstance(t.get('function'), dict) else {}
+                    params = fn.get('parameters') if isinstance(fn.get('parameters'), dict) else {}
+                    props = params.get('properties') if isinstance(params.get('properties'), dict) else {}
+                    if isinstance(fn.get('name'), str) and fn['name']:
+                        schemas[fn['name']] = props
+                parsed = RecipientParser(schemas if tools else None)
+            else:
+                parsed = ReasoningParser(implicit)
             output, terminal = {'content': '', 'reasoning_content': ''}, None
-            calls_parser, calls = (ToolCallParser(tools) if tools and not inkling else None), []
+            calls_parser, calls = (ToolCallParser(tools) if tools and not inkling and not chain else None), []
             def emit(pieces, final=False):
                 for key, chunk in pieces:
                     if key == 'content' and calls_parser:

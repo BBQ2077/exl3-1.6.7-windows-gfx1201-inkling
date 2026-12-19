@@ -1,8 +1,8 @@
 {
  "format": 1,
- "version": "v2026.12.19",
- "created_at": "2026-12-19T20:37:28+08:00",
- "payload_bytes": 48904483,
+ "version": "v2026.12.19b",
+ "created_at": "2026-12-19T21:40:37+08:00",
+ "payload_bytes": 48913324,
  "mutable_paths": [
   "models.json",
   "cache/",
@@ -3924,8 +3924,8 @@
   },
   {
    "path": "README.md",
-   "bytes": 31679,
-   "sha256": "e3aa506e05cdca53a25535575df97446947d841c9047787ff6514e074ad4612a"
+   "bytes": 32227,
+   "sha256": "413e8afb8daf68a9cfc3ed9adb69563af656fe585b07d77b0f34171c339c37b6"
   },
   {
    "path": "runtime.json",
@@ -3949,8 +3949,8 @@
   },
   {
    "path": "server.py",
-   "bytes": 84814,
-   "sha256": "26581b7cf7a0b3cc5fb5c56541cddb93ba8bfc3d206eb13d838fa25d8de8a134"
+   "bytes": 93107,
+   "sha256": "89b3b8fcbfd8047b05d1780812e3abf199f94af8236a15a01fb3e2ced8875fba"
   },
   {
    "path": "supported-architectures.json",

@@ -43,7 +43,7 @@ ExLlamaV3 的 HIP 核心是針對 `gfx1201` 預先編譯的。啟動時偵測到
 | `EXL3-1.6.7-gfx1201-inkling-B-app-*.zip` | 程式本體：ExLlamaV3、預編譯核心、`server.py`、網頁介面、測試 | 約 30 MB | 每次更新 |
 
 更新時通常只要下載新的 B 包覆蓋舊檔；Release 說明會註明要搭配哪一版 A 包。
-目前最新的是 B 包 `v2026.12.06`，搭配 A 包 `v2026.11.30`。
+目前最新的是 B 包 `v2026.12.19b`，搭配 A 包 `v2026.11.30`。
 
 B 包的內容和本倉庫的檔案相同，所以也可以直接 `git clone` 本倉庫代替 B 包，再把 A 包解壓進 clone 下來的資料夾（`python/` 已列在 `.gitignore`）；之後用 `git pull` 更新。
 
@@ -218,6 +218,7 @@ RX 9070 16 GB、Ryzen 7 5700（8 核，AVX2）、32 GB RAM，溫度 1.0／top_p 
 - 草稿只能用 v1.5 的 assistant（`DFlash2DraftModel`）；`turboderp/Muse-Glimmer-30B-assistant-exl3` 是 v1.0（`MuseGlimmerAssistantModel`），架構不同不能配。
 - 視覺塔的 processor 只有 `max_image_tokens`（沒有 `min_pixels`／`max_pixels`）；`--vision ram` 時權重放系統 RAM，算圖時才串流上顯卡（常駐顯存 0.01 GiB）。
 - 草稿的 noise-block embedding 用 raw lookup table、不走 target 的 `embed_norm`（跟 v1.0 的 `MuseGlimmerAssistant` 同慣例；Inkling 2 才走），由 `patches/0029` 處理。
+- 模型的輸出是 recipient chain（`<|start|>assistant to=self<|message|>…<|eom|>`）；`server.py` 的 `RecipientParser` 會把 `to=self` 放進 `reasoning_content`、`to=user`／`to=commentary` 放進 `content`、`to=<函式名>` 的 `<atem:function_calls>` 區塊解析成 OpenAI 格式的 `tool_calls`（請求有帶 `tools` 時才產出，`content` 裡夾的 atem 區塊也一樣處理）。只對 chat template 同時含 `to=self<|message|>`、`<|eom|>`、`<|start|>assistant` 的模型啟用（Inkling 2 仍走 `InklingParser`）。
 
 **RX 9070 建議設定**：
 
