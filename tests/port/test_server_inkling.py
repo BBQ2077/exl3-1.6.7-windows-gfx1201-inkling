@@ -2,7 +2,7 @@
 import os, sys, runpy, json
 root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 srv = runpy.run_path(os.path.join(root, "server.py"), run_name = "server_test")
-M = "D:/GGUFRun/LLM-MODELS-EXL3/Inkling-2-Mini-exl3-sc_3.10bpw"
+M = os.environ.get("EXL3_INKLING_MODEL", r"D:/Models/Inkling-2-Mini-exl3-sc_3.10bpw")
 src = open(os.path.join(M, "chat_template.jinja"), encoding = "utf-8").read()
 tpl = srv["HFTemplate"](src, "", "<|content_model_end_sampling|>")
 msgs = srv["template_messages"]([

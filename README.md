@@ -114,8 +114,8 @@ hf download parth-thakre/Qwen3.8-27B-DFlash2-EXL3-3.0bpw --local-dir LLM-MODELS-
 **RX 9070 建議設定**（實測最快、不溢出顯存）：
 
 ```bat
-server.cmd -m "D:\GGUFRun\LLM-MODELS-EXL3\Inkling-2-Mini-exl3-sc_3.10bpw" ^
-  -dm "D:\GGUFRun\LLM-MODELS-EXL3\Inkling-2-Mini-DFlash2-bf16" -ndt 5 ^
+server.cmd -m "D:\Models\Inkling-2-Mini-exl3-sc_3.10bpw" ^
+  -dm "D:\Models\Inkling-2-Mini-DFlash2-bf16" -ndt 5 ^
   -cs 32768 -cq 4 -chunk_size 4096 --parallel 1 --thinking on
 ```
 
@@ -167,7 +167,7 @@ hf download turboderp/Qwen4-35B-A3B-exl3 --revision 3.65bpw_h5_ng8 --local-dir L
 **RX 9070 建議設定**（Context 約 100K、Q4 KV、MTP 草稿）：
 
 ```bat
-server.cmd -m "D:\GGUFRun\LLM-MODELS-EXL3\Qwen4-35B-A3B-exl3-3.65bpw_h5_ng8" ^
+server.cmd -m "D:\Models\Qwen4-35B-A3B-exl3-3.65bpw_h5_ng8" ^
   -cs 98304 -cq 4 -mcs 80 -mtp -ndt 1 -rcs 0.25 -chunk_size 512 --parallel 1 --thinking on --vision ram
 ```
 
@@ -223,9 +223,9 @@ RX 9070 16 GB、Ryzen 7 5700（8 核，AVX2）、32 GB RAM，溫度 1.0／top_p 
 **RX 9070 建議設定**：
 
 ```bat
-server.cmd -m "D:\GGUFRun\LLM-MODELS-EXL3\Muse-Glimmer-1.5-30B-EXL3-3.0bpw" ^
+server.cmd -m "D:\Models\Muse-Glimmer-1.5-30B-EXL3-3.0bpw" ^
   -cs 98304 -cq 4 -chunk_size 1024 --parallel 1 -rcs 4 --thinking on --vision ram ^
-  -dm "D:\GGUFRun\LLM-MODELS-EXL3\Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw" -ndt 7
+  -dm "D:\Models\Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw" -ndt 7
 ```
 
 實測（RX 9070 16 GB、Context 98K Q4 KV、視覺 ram、SharkQuant 5.0bpw 草稿、temperature 1.0／top_p 0.95／top_k 64、seed 1234、600 tokens）：
