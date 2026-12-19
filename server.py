@@ -1048,7 +1048,7 @@ class Engine:
         torch = self.torch
         self.config.infer_params.vision_pinned = mode == 'ram'
         pp = self.config.vision_pp
-        if self.args.vision_max_pixels:
+        if self.args.vision_max_pixels and hasattr(pp, 'min_pixels') and hasattr(pp, 'max_pixels'):
             pp.max_pixels = max(pp.min_pixels, min(pp.max_pixels, self.args.vision_max_pixels))
         before = torch.cuda.memory_allocated()
         vision = Model.from_config(self.config, component='vision')
@@ -1056,7 +1056,9 @@ class Engine:
         used = (torch.cuda.memory_allocated() - before) / 2 ** 30
         self.vision = vision
         where = '系統 RAM（算圖時串流上顯卡）' if mode == 'ram' else '顯卡'
-        log(f'[EXL3] 視覺：已載入，權重放{where}，常駐顯存 {used:.2f} GiB；單張圖最多 {pp.max_pixels:,} 像素')
+        _mx = getattr(pp, 'max_pixels', None)
+        log(f'[EXL3] 視覺：已載入，權重放{where}，常駐顯存 {used:.2f} GiB；單張圖最多 '
+            + (f'{_mx:,} 像素' if _mx else f'{getattr(pp, "max_image_tokens", 0):,} tok'))
 
     def image_embedding(self, url):
         raw, img = decode_image(url)
@@ -1116,7 +1118,8 @@ class Engine:
                     disk_cache_size=int((self.args.disk_cache_size or 50) * 1024**3),
                     recurrent_cache_size=int(max(0.0, self.args.recurrent_cache_size) * 1024 ** 3),
                     dynamic_draft_tokens=self.args.dynamic_draft, draft_confidence=self.args.draft_confidence,
-                    ngram_match_min=self.args.ngram_match_min, hybrid_draft_tokens=self.args.hybrid_draft_tokens)
+                    ngram_match_min=self.args.ngram_match_min, hybrid_draft_tokens=self.args.hybrid_draft_tokens,
+                    record_draft_stats=(os.environ.get('EXL3_DRAFT_STATS') == '1'))
                 log(f"[EXL3] 加速：多列快路徑 {'開' if os.environ.get('EXL3_GEMV_WMMA') != '0' else '關'}"
                     f"（上限 {os.environ.get('EXL3_GEMV_MAX_M')} 列，TN {os.environ.get('EXL3_GEMV_WMMA_TN', '1')}）"
                     f"｜#490 草稿查表放 RAM {'開' if os.environ.get('EXL3_DFLASH2_HOST_CB') == '1' else '關'}"
@@ -1581,6 +1584,16 @@ class Handler(BaseHTTPRequestHandler):
                 'rejected_draft_tokens': terminal.get('rejected_draft_tokens'), 'cancelled': state.cancelled.is_set()}
             engine.latest = {'request_id': rid, 'usage': usage, **metrics}
             timings = live.timings(terminal or None)
+            if os.environ.get('EXL3_DRAFT_STATS') == '1':
+                try:
+                    ds = getattr(live.job, 'draft_stats', None) or []
+                    hist = {}
+                    for _pos, _win, _acc in ds:
+                        h = hist.setdefault(_win, {})
+                        h[_acc] = h.get(_acc, 0) + 1
+                    log('[EXL3][DRAFTSTATS] rounds=%d ' % len(ds) + json.dumps({str(w): {str(k): h[k] for k in sorted(h)} for w, h in sorted(hist.items())}))
+                except Exception as _e:
+                    log('[EXL3][DRAFTSTATS] err ' + repr(_e))
             if streaming:
                 event({}, reason, usage=usage, metrics=metrics, timings=timings)
                 self.wfile.write(b'data: [DONE]\n\n')

@@ -5,6 +5,7 @@
 - 內附 CPython 3.12.0、PyTorch `2.13.0+rocm10.1.0`（AMD TheRock）、Triton Windows `3.7.1.post27`、ROCm 10.1 執行庫。
 - ExLlamaV3 dev（1.6.7，含 Inkling 2 循環架構與 MTP）的 C++／HIP 擴充已針對 `gfx1201` 預先編譯（`native/exllamav3_ext.pyd`）。
 - Qwen4-35B-A3B（`Qwen4MoeForConditionalGeneration`）可載入；MoE 專家可放 CPU（`-mcl`／`-mcs`），16 GB 卡跑 3.65bpw、Context 98K、MTP：生成約 55 tok/s、填充約 550 tok/s。
+- Muse-Glimmer-1.5-30B（EXL3）＋ v1.5 assistant DFlash2 草稿可載入；視覺塔可放 RAM（`--vision ram`），3.0bpw、Context 98K Q4 KV：SVG／數學題生成約 55 tok/s。
 - `server.py`：OpenAI 相容 API 伺服器，附 llama.cpp 網頁介面，支援思考模式、工具呼叫、DFlash2 投機解碼、多輪前文快取、看圖。
 - 推薦搭配 **[GGUFRun](https://github.com/BBQ2077/GGUFRun)** 使用：在圖形介面選模型、調參數、一鍵啟動。
 - 可同時處理多個請求（`--parallel` 1～8，預設 2）：每一路有自己的串流、可各自取消，主模型與草稿各只載一份。
@@ -210,6 +211,36 @@ RX 9070 16 GB、Ryzen 7 5700（8 核，AVX2）、32 GB RAM，溫度 1.0／top_p 
 
 **[Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw](https://huggingface.co/Mia-AiLab/Qwen4-35B-A3B-EXL3-2.5bpw)**：也能載入（hyper-connection 的 mix 權重是 EXL3 量化，由 0028 在載入時反量化）。專家是 mcg codebook，不能用 `-mcl`／`-mcs`，整顆 GPU 常駐約 12.4 GiB；加上 runtime 開銷，16 GB 卡會溢出約 1.1 GiB 到共用記憶體。實測 Context 32768、MTP `-ndt 1`、溢出約 1.1 GiB 時：生成 53～59 tok/s（草稿接受率 62～67%）、填充 1,330～1,430 tok/s；生成速度主要跟著草稿接受率變動，接受率 47% 的看圖題約 46 tok/s。n-gram 查表 38.1 GiB（BF16，包在主分片裡），`-ngr` 需要 48 GB 以上 RAM。
 
+### Muse-Glimmer-1.5-30B（DFlash2 草稿）
+
+主模型：[aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw](https://huggingface.co/aktor-lab/Muse-Glimmer-1.5-30B-EXL3-3.0bpw)（磁碟 17.02 GB）；草稿：[SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw](https://huggingface.co/SharkQuant/Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw)（1.879 GB，v1.5 的 `DFlash2DraftModel`）。
+
+- 草稿只能用 v1.5 的 assistant（`DFlash2DraftModel`）；`turboderp/Muse-Glimmer-30B-assistant-exl3` 是 v1.0（`MuseGlimmerAssistantModel`），架構不同不能配。
+- 視覺塔的 processor 只有 `max_image_tokens`（沒有 `min_pixels`／`max_pixels`）；`--vision ram` 時權重放系統 RAM，算圖時才串流上顯卡（常駐顯存 0.01 GiB）。
+- 草稿的 noise-block embedding 用 raw lookup table、不走 target 的 `embed_norm`（跟 v1.0 的 `MuseGlimmerAssistant` 同慣例；Inkling 2 才走），由 `patches/0029` 處理。
+
+**RX 9070 建議設定**：
+
+```bat
+server.cmd -m "D:\GGUFRun\LLM-MODELS-EXL3\Muse-Glimmer-1.5-30B-EXL3-3.0bpw" ^
+  -cs 98304 -cq 4 -chunk_size 1024 --parallel 1 -rcs 4 --thinking on --vision ram ^
+  -dm "D:\GGUFRun\LLM-MODELS-EXL3\Muse-Glimmer-1.5-30B-assistant-EXL3-5.0bpw" -ndt 7
+```
+
+實測（RX 9070 16 GB、Context 98K Q4 KV、視覺 ram、SharkQuant 5.0bpw 草稿、temperature 1.0／top_p 0.95／top_k 64、seed 1234、600 tokens）：
+
+| 題目 | 草稿 | 生成 | 草稿接受率 | 每步收下 |
+|---|---|---|---|---|
+| 鵜鶘騎自行車 SVG | `-ndt 7` | **54.7 tok/s** | 25% | 2.76 token |
+| 數學應用題（GSM8K） | `-ndt 7` | **55.3 tok/s** | 26% | 2.84 token |
+| 數學應用題（GSM8K） | `-ndt 15` | 54.9 tok/s | 13% | 2.98 token |
+| 鵜鶘騎自行車 SVG | `-ndt 15` | 49.0 tok/s | 11% | 2.63 token |
+
+- 不開草稿約 34 tok/s；生成中顯存：專用 15.2～15.5 GiB、共用 3.97→4.04 GiB（共用裡是 pinned 的視覺 RAM，不是溢出）。
+- 官方建議每步 1 anchor＋15 drafted，但這顆草稿的接受長度只有 2.1～3.0 token（官方 v1.0 DFlash2 的 gate 是 5.7），多出來的位置大多被拒絕，`-ndt 7` 較快。
+- aktor-lab 的 4.0bpw-mixed 草稿接受率相同，同條件速度約慢 10～14%。
+- 3.5bpw 主模型在 98K KV 下會溢出（生成掉到約 10 tok/s），3.0bpw 才放得進 16 GB。
+
 ### 其他 EXL3 模型
 
 架構列在 `supported-architectures.json` 的 EXL3 模型都能載入。dense 模型的權重和 KV cache 全部放顯卡，**模型大小＋context 必須塞得進顯存**；MoE 模型的專家是 mul1 codebook 時可以用 `-mcl`／`-mcs` 放到 CPU。
@@ -376,7 +407,7 @@ DFlash2 3.0bpw 草稿、temp 0.7、同一次啟動先暖機再量；文章題約
 |---|---|
 | `python/` | 內附 Python、PyTorch、ROCm、Triton（A 包） |
 | `app/exllamav3/` | ExLlamaV3 dev 1.6.7（`58ae3027`）加 `patches/` 的原始碼（`app/examples/` 為官方範例與聊天程式） |
-| `patches/` | 相對上游 dev 的 28 個補丁（`git am` 可重建同一份原始碼） |
+| `patches/` | 相對上游 dev 的 29 個補丁（`git am` 可重建同一份原始碼） |
 | `doc/env_vars.md` | 全部 `EXL3_*` 環境變數說明 |
 | `provenance.json` | 版本來源與兩個 `.pyd` 的 SHA-256 |
 | `native/` | 預編譯擴充 `exllamav3_ext.pyd`、`hip_utils.pyd` |

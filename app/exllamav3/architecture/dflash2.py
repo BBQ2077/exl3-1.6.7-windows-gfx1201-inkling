@@ -268,10 +268,15 @@ class DFlash2Model(Model):
                for layer_id in self.config.target_layer_ids):
             raise ValueError("DFlash2 target_layer_ids contains a layer outside the target model")
         # The drafter reads the target's input embedding: on a target with an embedding norm after the table
-        # (Inkling 2), that is the normed row
+        # (Inkling 2), that is the normed row. Muse Glimmer's assistant drafter embeds the noise block from
+        # the raw lookup table, bypassing the target's embedding norm (same convention as
+        # MuseGlimmerAssistant, the DFlash v1 drafter of the same family); measured on Muse Glimmer 1.5
+        # 3.0bpw: raw embedding 2.98 tok/round vs 2.46 for the normed row (GSM8K prompt, ndt 15).
         embed_norm = target.modules[1] if len(target.modules) > 1 else None
+        arch = getattr(target.config, "arch_string", "") or ""
         self.input_layer.embed_modules = 2 if (
             isinstance(embed_norm, RMSNorm) and embed_norm.key.endswith(".embed_norm")
+            and not arch.startswith("MuseGlimmer")
         ) else 1
         self.attached_model = weakref.ref(target)
         self.input_layer.attached_model = weakref.ref(target)
