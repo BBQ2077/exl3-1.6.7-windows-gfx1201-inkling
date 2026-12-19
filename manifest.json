@@ -1,8 +1,8 @@
 {
  "format": 1,
- "version": "v2026.12.19b",
- "created_at": "2026-12-19T21:40:37+08:00",
- "payload_bytes": 48913324,
+ "version": "v2026.12.19c",
+ "created_at": "2026-12-19T21:50:47+08:00",
+ "payload_bytes": 48913261,
  "mutable_paths": [
   "models.json",
   "cache/",
@@ -3924,8 +3924,8 @@
   },
   {
    "path": "README.md",
-   "bytes": 32227,
-   "sha256": "413e8afb8daf68a9cfc3ed9adb69563af656fe585b07d77b0f34171c339c37b6"
+   "bytes": 32142,
+   "sha256": "403af0e584245446fd7614c474c2083fd4de71542dac3fe5b71be5537db8e76e"
   },
   {
    "path": "runtime.json",
@@ -4149,8 +4149,8 @@
   },
   {
    "path": "tests/port/test_server_inkling.py",
-   "bytes": 2046,
-   "sha256": "bcea6637c11c8ceb1376c230a5189e264b80cdf3eedba0be119375879ac66c69"
+   "bytes": 2068,
+   "sha256": "69b581564073e84199c450560598237ca4062cf7dbe1a61d9956cb78cc0c55a0"
   },
   {
    "path": "tests/run_generation_checks.py",
